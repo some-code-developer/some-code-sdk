@@ -2,7 +2,9 @@ const Imap = require("node-imap");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("node:crypto");
-const { Base64Decode } = require("base64-stream");
+
+const { Transform } = require("node:stream");
+const { Buffer } = require("node:buffer");
 
 // Documentation
 // https://www.npmjs.com/package/node-imap
@@ -11,6 +13,7 @@ const { Base64Decode } = require("base64-stream");
 
 //NOTE: cleanPath function prevents access to the files or folders outside files directory
 const { cleanPath } = require("./utils");
+const { it } = require("node:test");
 
 actionParameters.ExecutionResult = SUCCESS;
 
@@ -56,7 +59,7 @@ function buildAttMessageFunction(attachment) {
 
   return function (msg, seqno) {
     msg.on("body", (stream, info) => {
-      // writing attachent
+      // writing attachment
       // Create a write stream so that we can stream the attachment to file;
       logger.debug(`${id} - Saving attachment: ${filename}, ${JSON.stringify(info)}`);
       // Creating directory
@@ -69,7 +72,19 @@ function buildAttMessageFunction(attachment) {
       // so we decode during streaming using
       if (toUpper(encoding) === "BASE64") {
         // the stream is base64 encoded, so here the stream is decode on the fly and piped to the write stream (file)
-        stream.pipe(new Base64Decode()).pipe(writeStream);
+        let remainder = "";
+        const decoder = new Transform({
+          transform(chunk, encoding, callback) {
+            const data = remainder + chunk.toString("ascii").replace(/\s/g, "");
+            const completeLength = data.length - (data.length % 4);
+            remainder = data.slice(completeLength);
+            callback(null, Buffer.from(data.slice(0, completeLength), "base64"));
+          },
+          flush(callback) {
+            callback(null, Buffer.from(remainder, "base64"));
+          },
+        });
+        stream.pipe(decoder).pipe(writeStream);
       } else {
         // here we have none or some other decoding streamed directly to the file which renders it useless probably
         stream.pipe(writeStream);

@@ -1,4 +1,4 @@
-require('dotenv').config();
+process.loadEnvFile(require('node:path').resolve(__dirname, '../../.env'));
 const os = require('node:os');
 const executeAction = require('../../utils/action_execute.js');
 

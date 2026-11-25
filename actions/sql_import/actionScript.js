@@ -197,9 +197,20 @@ async function importPostres() {
 
     if (fieldNames.length === 0) throw new Error(`No Field names`);
 
-    const query = `COPY ${actionParameters.targetTable} (${fieldNames.join(",")}) FROM STDIN WITH CSV DELIMITER AS \'\t\'`;
+    const query = `COPY ${actionParameters.targetTable} (${fieldNames.join(",")}) FROM STDIN WITH CSV DELIMITER AS '\t'`;
 
     const dataStream = client.query(from(query));
+
+    // Handle stream errors
+    dataStream.on("error", (err) => {
+      logger.error("COPY stream error:", err.message);
+    });
+
+    // Use a Promise to wait for stream finish
+    const dataPromise = new Promise((resolve, reject) => {
+      dataStream.on("finish", resolve);
+      dataStream.on("error", reject);
+    });
 
     dataRow.length = fieldNames.length;
 
@@ -222,43 +233,56 @@ async function importPostres() {
     //logger.error(JSON.stringify(guids, null, 4));
 
     const rl = readline.createInterface({
-      input: fs.createReadStream(sourceFile),
+      input: fs.createReadStream(sourceFile, { highWaterMark: 64 * 1024 }), // default is 16KB
       crlfDelay: Infinity,
     });
 
-    // Reading data line by line
-    for await (const line of rl) {
-      linesRead++;
-      if (linesRead > linesToSkip) {
-        data = splitFunction(line);
+    const BUFFER_LIMIT = 5000;
+    let buffer = "";
+    let bufferedLines = 0;
 
-        //Only copying data for the mapped fields
-        for (let i = 0; i < mapping.length; i++) dataRow[mapping[i].no] = data[mapping[i].sourceFieldId];
+    try {
+      // Reading data line by line
+      for await (const line of rl) {
+        linesRead++;
+        if (linesRead > linesToSkip) {
+          data = splitFunction(line);
 
-        //Only copying data for the fields with date formats assigned
-        for (let i = 0; i < dateFormats.length; i++)
-          dataRow[dateFormats[i].no] = dayjs(dataRow[dateFormats[i].no], dataRow[dateFormats[i].dateFormat]).format(DATE_FORMAT);
+          //Only copying data for the mapped fields
+          for (let i = 0; i < mapping.length; i++) dataRow[mapping[i].no] = data[mapping[i].sourceFieldId];
 
-        // Assigning  guids
-        for (let i = 0; i < guids.length; i++) dataRow[guids[i]] = crypto.randomUUID();
+          //Only copying data for the fields with date formats assigned
+          for (let i = 0; i < dateFormats.length; i++)
+            dataRow[dateFormats[i].no] = dayjs(dataRow[dateFormats[i].no], dataRow[dateFormats[i].dateFormat]).format(DATE_FORMAT);
 
-        // Assigning  RowNs
-        for (let i = 0; i < rowNs.length; i++) dataRow[rowNs[i]] = linesRead;
+          // Assigning  guids
+          for (let i = 0; i < guids.length; i++) dataRow[guids[i]] = crypto.randomUUID();
 
-        // Adding Data
-        try {
-          dataStream.write(`${dataRow.join("\t")}\n`);
+          // Assigning  RowNs
+          for (let i = 0; i < rowNs.length; i++) dataRow[rowNs[i]] = linesRead;
+
+          // Adding Data
+
+          buffer += `${dataRow.join("\t")}\n`;
+
+          if (++bufferedLines >= BUFFER_LIMIT) {
+            dataStream.write(buffer);
+            buffer = "";
+            bufferedLines = 0;
+          }
           totalRecords++;
-        } catch (e) {
-          logger.error(e.message);
-          logger.error("Values:");
-          logger.error(JSON.stringify(dataRow, null, 4));
+          printProgress(line);
+          if (linesRead === maxLinesToRead + linesToSkip) break;
         }
-        printProgress(line);
-        if (linesRead === maxLinesToRead + linesToSkip) break;
       }
+      if (buffer.length > 0) {
+        dataStream.write(buffer);
+      }
+    } catch (e) {
+      logger.error(e.message);
     }
     dataStream.end();
+    await dataPromise;
   } finally {
     client.release();
   }
@@ -341,7 +365,7 @@ async function importTypeORM() {
   //logger.debug(insertSQL);
 
   const rl = readline.createInterface({
-    input: fs.createReadStream(sourceFile),
+    input: fs.createReadStream(sourceFile, { highWaterMark: 64 * 1024 }), // default is 16KB
     crlfDelay: Infinity,
   });
 
@@ -498,7 +522,7 @@ async function importSQLServer() {
   });
 
   const rl = readline.createInterface({
-    input: fs.createReadStream(sourceFile),
+    input: fs.createReadStream(sourceFile, { highWaterMark: 64 * 1024 }), // default is 16KB
     crlfDelay: Infinity,
   });
 

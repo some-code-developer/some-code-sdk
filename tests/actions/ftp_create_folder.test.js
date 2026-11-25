@@ -1,4 +1,4 @@
-require('dotenv').config();
+process.loadEnvFile(require('node:path').resolve(__dirname, '../../.env'));
 const executeAction = require('../../utils/action_execute.js');
 const ftp = require('basic-ftp');
 

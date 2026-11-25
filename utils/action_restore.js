@@ -1,6 +1,6 @@
 // Restore single action
 
-require('dotenv').config();
+process.loadEnvFile(require('node:path').resolve(__dirname, '../.env'));
 
 const fs = require('fs');
 const path = require('node:path');
