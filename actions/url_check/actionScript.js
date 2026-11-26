@@ -1,13 +1,12 @@
-const fetch = require('node-fetch');
+const fetch = require("node-fetch");
 
 actionParameters.ExecutionResult = SUCCESS;
 try {
   let url = actionParameters.url;
-  const response = await fetch(url, { method: 'HEAD' });
+  const response = await fetch(url, { method: "HEAD" });
   actionParameters.responseStatus = response.status;
   actionParameters.responseStatusText = response.statusText;
-  if (response.status !== 200) throw new Error(response.statusText);
-  actionParameters.responseHeaders = response.headers;
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`.trim());
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;

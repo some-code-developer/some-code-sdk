@@ -1,0 +1,47 @@
+Create a new connection for this Some Code SDK.
+
+Connection folder name: <connection_name>
+Display name: <name>
+Service or protocol: <service or protocol>
+Purpose: <describe how actions will use this connection>
+Connection parameters: <names, types, defaults and required fields>
+Authentication: <authentication method and required credentials>
+Validation behavior: <what a successful validation must prove>
+
+Inspect README.md, utils/connection_test.js, similar existing connections, and actions consuming comparable credentials before implementing. Follow the repository’s conventions.
+
+Create these three files under connections/<connection_name>/:
+1. validationScript.js
+2. metaData.json
+3. properties.json
+
+Requirements:
+- Implement complete, working connection validation.
+- Use the SDK’s injected connectionParameters, SUCCESS and ERROR variables and CommonJS require conventions. Do not export or invoke a standalone application.
+- Return an object with status and message: { status: SUCCESS, message: "..." } or { status: ERROR, message: "..." }. Do not return only a status string or boolean.
+- Do not assume action runtime globals such as logger, actionParameters or stepExecutionInfo are available. Inspect the validator runner to confirm its context.
+- Treat properties.json as the source of truth for connection parameters. Declare every connectionParameters property used by the script.
+- Follow existing property schemas for labels, types, defaults, required fields and secret/password fields. Do not add action execution output properties to the credential schema.
+- Validate required parameters before contacting the service. Normalize numeric and checkbox values consistently. Apply missing-value defaults in the script because the runner does not supply UI defaults. Reject invalid explicit values, including out-of-range ports.
+- Use a lightweight, non-destructive operation to verify connectivity and authentication. Do not send messages, publish events, alter remote data or create resources merely to validate credentials.
+- State accurately what validation proves. Do not claim that authentication establishes permissions or resource access that were not tested.
+- Set bounded connection and request timeouts and disable automatic retries or reconnection where appropriate. Ensure failures cannot leave the validator waiting indefinitely.
+- Await asynchronous operations, handle event-driven client errors and premature connection closure, and close clients, sockets and other resources reliably on success and failure.
+- Handle cleanup errors without replacing an earlier, more useful validation failure. Return ERROR if cleanup fails after otherwise successful validation.
+- Preserve TLS certificate verification. Do not disable it to make a connection succeed.
+- Never log credentials, tokens, connection strings containing secrets or sensitive response bodies. Sanitize errors returned to the user if a client library includes secrets in them.
+- Prefer native APIs supported by the project's Node.js version and dependencies already installed.
+- If additional packages are necessary, install them as direct dependencies and update package.json and package-lock.json.
+- Supply meaningful metadata without inventing author identities.
+- Connections normally contain the three files listed above. Add an icon or metaDataDefinition.json only if the repository conventions or requested connection explicitly require them.
+- Add tests in tests/connections/<connection_name>.unit.test.js covering successful validation, invalid inputs, authentication/network errors, timeouts and cleanup where applicable.
+- Add meaningful integration tests in tests/connections/<connection_name>.integration.test.js using the real SDK runner. Follow existing test conventions and register the suite in the integration configuration.
+- Keep external-service integration tests explicitly opt-in. Use dedicated test credentials and document the required setup. Do not contact external services during default test runs.
+- Run relevant checks and tests. Avoid unrelated changes to existing connections or actions.
+
+In the final response, list:
+- Files created or changed.
+- Connection parameters and an example configuration with placeholder credentials.
+- What successful validation proves and any limitations.
+- Tests run and their results, including anything skipped.
+- Every newly installed package, its version and why it was needed. If none were installed, explicitly state “No new packages installed.”

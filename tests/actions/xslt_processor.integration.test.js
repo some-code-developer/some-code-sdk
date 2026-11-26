@@ -43,6 +43,9 @@ describe(`${action} Tests`, () => {
     // assert
     expect(result).toBe(SUCCESS);
     expect(typeof actionParameters.result).toBe('string');
+    expect(actionParameters.result).toContain('<Company>James Bond Production</Company>');
+    expect(actionParameters.result).toContain('<Company>Green Cloud</Company>');
+    expect(actionParameters.result).toContain('<Amount>14</Amount>');
   });
 
   test('Testing Failure - missing xml', async () => {

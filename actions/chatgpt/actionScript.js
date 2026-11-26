@@ -1,7 +1,7 @@
 // Documentation
 // https://www.npmjs.com/package/openai
 
-const { OpenAI } = require('openai');
+const { OpenAI } = require("openai");
 actionParameters.ExecutionResult = SUCCESS;
 try {
   const openai = new OpenAI({
@@ -9,11 +9,13 @@ try {
   });
 
   const chatCompletion = await openai.chat.completions.create({
-    messages: [{ role: 'user', content: actionParameters.prompt }],
+    messages: [{ role: "user", content: actionParameters.prompt }],
     model: actionParameters.model,
   });
 
-  actionParameters.completion = chatCompletion.choices[0].text;
+  const message = chatCompletion.choices?.[0]?.message;
+  if (typeof message?.content !== "string") throw new Error(message?.refusal || "No text completion returned");
+  actionParameters.Completion = message.content;
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;

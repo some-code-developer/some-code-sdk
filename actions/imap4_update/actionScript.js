@@ -1,83 +1,47 @@
 const Imap = require("node-imap");
-
-// Documentation
-// https://www.npmjs.com/package/node-imap
-
-// This is a very complex action so it might have errors
-
 actionParameters.ExecutionResult = SUCCESS;
-
-function updateMessage() {
-  const p = new Promise((resolve, reject) => {
-    const parameters = {
-      user: actionParameters.connection.user,
-      password: actionParameters.connection.password,
-      host: actionParameters.connection.host,
-      port: actionParameters.connection.port,
-      tls: actionParameters.connection.usetls,
-      autotls: "always",
-      tlsOptions: {
-        rejectUnauthorized: false,
-      },
-      authTimeout: 3000,
-    };
-
-    const imap = new Imap(parameters);
-
-    imap.once("error", (err) => reject(err));
-
-    imap.once("ready", () => imapReady());
-    imap.connect();
-
-    function failed(message) {
-      imap.end();
-      reject(new Error(message));
-    }
-
-    function imapReady() {
-      imap.openBox(actionParameters.box, false, (err, box) => {
-        if (err) return failed(`Failed to open ${box} ${err}`);
-
-        if (actionParameters.action === "MAR") {
-          imap.addFlags(actionParameters.uid, ["\\Seen"], (err) => {
-            if (err) return failed(`Failed to mark as read! ${err}`);
-            logger.debug(`Marked as read!`);
-            imap.end();
-            resolve();
-          });
-        }
-
-        if (actionParameters.action === "DM") {
-          imap.addFlags(actionParameters.uid, ["\\Deleted"], (err) => {
-            if (err) return failed(`Failed to mark as deleted! ${err}`);
-            logger.debug(`Marked as deleted!`);
-            imap.end();
-            resolve();
-          });
-        }
-
-        if (actionParameters.action === "MTF") {
-          imap.move(actionParameters.uid, actionParameters.actionBox, (err) => {
-            if (err) return failed(`Failed to move to folder: ${actionParameters.actionBox}, ${err}`);
-            logger.debug(`Moved to folder: ${actionParameters.actionBox}`);
-            imap.end();
-            resolve();
-          });
-        }
-      });
-    }
-  });
-  return p;
+let imap;
+function call(method, ...args) {
+  return new Promise((resolve, reject) => imap[method](...args, (error, value) => (error ? reject(error) : resolve(value))));
 }
-
 try {
-  await updateMessage();
+  if (!["MAR", "DM", "MTF"].includes(actionParameters.action)) throw new Error("Invalid completion action");
+  if (actionParameters.uid == null || String(actionParameters.uid).trim() === "") throw new Error("Missing message UID");
+  if (actionParameters.action === "MTF" && !actionParameters.actionBox) throw new Error("Missing destination mailbox");
+  const connection = actionParameters.connection;
+  imap = new Imap({
+    user: connection.user,
+    password: connection.password,
+    host: connection.host,
+    port: connection.port,
+    tls: [true, "true", 1, "1"].includes(connection.usetls),
+    autotls: "always",
+    authTimeout: 3000,
+  });
+  await new Promise((resolve, reject) => {
+    imap.on("error", reject);
+    imap.once("end", () => reject(new Error("IMAP connection ended before processing completed")));
+    imap.once("close", () => reject(new Error("IMAP connection closed before processing completed")));
+    imap.once("ready", () => {
+      (async () => {
+        await call("openBox", actionParameters.box, false);
+        if (actionParameters.action === "MAR") await call("addFlags", actionParameters.uid, ["\\Seen"]);
+        else if (actionParameters.action === "DM") {
+          await call("addFlags", actionParameters.uid, ["\\Deleted"]);
+          if (imap.serverSupports("UIDPLUS")) await call("expunge", actionParameters.uid);
+        } else await call("move", actionParameters.uid, actionParameters.actionBox);
+        await call("closeBox", false);
+      })().then(resolve, reject);
+    });
+    imap.connect();
+  });
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;
   stepExecutionInfo.message = e.message;
   logger.error(e.message);
   logger.error(e.stack.replace(e.message, ""));
+} finally {
+  if (imap) imap.end();
 }
-
 return actionParameters.ExecutionResult;

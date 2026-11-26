@@ -11,7 +11,7 @@ actionParameters.ExecutionResult = SUCCESS;
 try {
   const fileName = cleanPath(actionParameters.file);
   const directory = path.dirname(fileName);
-  const stats = fs.statSync(fileName);
+  const stats = fs.lstatSync(fileName);
 
   const metaData = {
     fileName,

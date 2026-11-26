@@ -1,61 +1,49 @@
-// Documentation
-// https://www.npmjs.com/package/node-imap
-
-const Imap = require('node-imap');
-
+const Imap = require("node-imap");
 actionParameters.ExecutionResult = SUCCESS;
-
-function getBoxes() {
-  const p = new Promise((resolve, reject) => {
-    const parameters = {
-      user: actionParameters.connection.user,
-      password: actionParameters.connection.password,
-      host: actionParameters.connection.host,
-      port: actionParameters.connection.port,
-      tls: actionParameters.connection.usetls,
-      autotls: 'always',
-      tlsOptions: {
-        rejectUnauthorized: false,
-      },
-      authTimeout: 3000,
-    };
-
-    const imap = new Imap(parameters);
-
-    imap.once('error', (err) => reject(err));
-
-    imap.once('ready', () => imapReady());
-    imap.connect();
-
-    async function imapReady() {
-      const bx = [];
-      await imap.getBoxes(async function more(err, boxes, path) {
-        if (err) throw err;
-        if (!path) path = '';
-        for (const key in boxes) {
-          if (boxes[key].children) {
-            if (boxes[key].attribs.length !== 0) if (boxes[key].attribs[0] !== 'NOSELECT') bx.push(path + key);
-            await more(undefined, boxes[key].children, path + key + boxes[key].delimiter);
-          } else bx.push(path + key);
-        }
-        if (path === '') {
-          imap.end();
-          resolve(bx);
-        }
-      });
-    }
-  });
-  return p;
+let imap;
+function call(method, ...args) {
+  return new Promise((resolve, reject) => imap[method](...args, (error, value) => (error ? reject(error) : resolve(value))));
 }
-
 try {
-  actionParameters.boxes = await getBoxes();
+  actionParameters.boxes = [];
+  const connection = actionParameters.connection;
+  imap = new Imap({
+    user: connection.user,
+    password: connection.password,
+    host: connection.host,
+    port: connection.port,
+    tls: [true, "true", 1, "1"].includes(connection.usetls),
+    autotls: "always",
+    authTimeout: 3000,
+  });
+  await new Promise((resolve, reject) => {
+    imap.on("error", reject);
+    imap.once("end", () => reject(new Error("IMAP connection ended before processing completed")));
+    imap.once("close", () => reject(new Error("IMAP connection closed before processing completed")));
+    imap.once("ready", () => {
+      (async () => {
+        const boxes = await call("getBoxes");
+        const result = [];
+        function collect(boxes, prefix = "") {
+          for (const [name, box] of Object.entries(boxes || {})) {
+            const selectable = !(box.attribs || []).some((flag) => String(flag).replace(/^\\/, "").toUpperCase() === "NOSELECT");
+            if (selectable) result.push(prefix + name);
+            if (box.children) collect(box.children, prefix + name + (box.delimiter || "/"));
+          }
+        }
+        collect(boxes);
+        actionParameters.boxes = result;
+      })().then(resolve, reject);
+    });
+    imap.connect();
+  });
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;
   stepExecutionInfo.message = e.message;
   logger.error(e.message);
   logger.error(e.stack.replace(e.message, ""));
+} finally {
+  if (imap) imap.end();
 }
-
 return actionParameters.ExecutionResult;

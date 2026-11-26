@@ -11,7 +11,7 @@ try {
   actionParameters.data = [];
 
   const rl = readline.createInterface({
-    input: fs.createReadStream(l),
+    input: fs.createReadStream(file),
     crlfDelay: Infinity,
   });
 

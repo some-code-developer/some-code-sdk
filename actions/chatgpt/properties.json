@@ -18,7 +18,7 @@
     "response": false,
     "static": false,
     "hasdefault": true,
-    "default": "text-davinci-003"
+    "default": "gpt-4.1-mini"
   },
   {
     "label": "Prompt",

@@ -1,0 +1,38 @@
+Create a new action for this Some Code SDK.
+
+Action folder name: <snake_case_name>
+Display name: <name>
+Purpose: <describe the required behavior>
+Inputs: <input names, types, defaults and required fields>
+Outputs: <output names and types>
+
+Inspect README.md, the SDK execution runner, and similar existing actions before implementing. Follow the repository’s conventions.
+
+Create these five files under actions/<snake_case_name>/:
+1. actionScript.js
+2. <snake_case_name>.svg
+3. metaData.json
+4. metaDataDefinition.json
+5. properties.json
+
+Requirements:
+- Implement complete, working behavior.
+- Use the SDK’s injected runtime variables and CommonJS require conventions. Do not export or invoke a standalone application.
+- Treat properties.json as the source of truth for action inputs and outputs. Declare every actionParameters property used by the script, including ExecutionResult and ExecutionMessage.
+- Use appropriate property types, labels, defaults, validation and response settings, following comparable actions.
+- Return SUCCESS or ERROR through actionParameters.ExecutionResult. On failure, populate ExecutionMessage and stepExecutionInfo.message and log the error safely.
+- Await asynchronous operations and close files, streams and connections reliably.
+- Validate inputs and avoid logging credentials or sensitive data.
+- Prefer native APIs supported by the project's Node.js version and dependencies already installed.
+- If additional packages are necessary, install them as direct dependencies and update package.json and package-lock.json.
+- Create a valid, self-contained SVG icon named exactly like the action folder.
+- Supply meaningful metadata without inventing author identities.
+- Add tests in tests/actions/<snake_case_name>.unit.test.js and, where meaningful, <snake_case_name>.integration.test.js. Follow existing test conventions and register integration suites in the relevant configuration.
+- Keep external-service tests explicitly opt-in.
+- Run the relevant checks and tests. Avoid unrelated changes.
+
+In the final response, list:
+- Files created or changed.
+- Inputs, outputs and an example configuration.
+- Tests run and their results, including anything skipped.
+- Every newly installed package, its version and why it was needed. If none were installed, explicitly state “No new packages installed.”

@@ -1,30 +1,30 @@
 const ftp = require("basic-ftp");
-var result = { status: SUCCESS, message: "Success" };
 
-const client = new ftp.Client();
-//client.ftp.verbose = true
-
+const result = { status: SUCCESS, message: "Success" };
+let client;
 try {
-  // Documentation
-  // https://www.npmjs.com/package/basic-ftp?activeTab=readme
-
-  const connection = {
+  if (!connectionParameters.host) throw new Error("Missing FTP host");
+  const port = Number(connectionParameters.port == null || connectionParameters.port === "" ? 21 : connectionParameters.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid FTP port");
+  client = new ftp.Client(10000);
+  await client.access({
     host: connectionParameters.host,
-    port: Number(connectionParameters.port),
+    port,
     user: connectionParameters.user,
     password: connectionParameters.password,
-    secure: connectionParameters.secure,
-  };
-
-  await client.access(connection);
-
-  //console.log(await client.list())
-  //console.log(await client.features())
-} catch (e) {
+    secure: [true, "true", 1, "1"].includes(connectionParameters.secure),
+  });
+} catch (error) {
   result.status = ERROR;
-  result.message = e.message;
+  result.message = error.message;
+} finally {
+  try {
+    if (client) client.close();
+  } catch (error) {
+    if (result.status === SUCCESS) {
+      result.status = ERROR;
+      result.message = error.message;
+    }
+  }
 }
-
-client.close();
-
 return result;

@@ -1,606 +1,357 @@
-// Documentation
-// https://typeorm.io/
-// https://www.npmjs.com/package/mssql
-/*
-
-Importing data is a very difficult task and it might fail due to various reasons
-
-Here some tips:
-
-1 Start from small files
-2 Specify correct delimiter a quote
-3 Set lines to skip
-4 If the date field is already in YYYY-MM-DD HH:mm:ss.SSS format there is no need to specify date time format
-
-Found a bug? 
-Let us know on github
-https://github.com/some-code-developer/sdk
-
-*/
-
-// mappingType: "0" Not Mapped
-// mappingType: "1" Mapped to Field
-// mappingType: "2" Mapped to Variable
-// mappingType: "3" Row Number
-// mappingType: "4" GUID
-
-// When importing data into MS SQL all fields are used for insert
-// for the rest of the databases only 'Mapped' fields are used for insert
-
 const typeorm = require("typeorm");
 const sql = require("mssql");
 const pg = require("pg");
 const { from } = require("pg-copy-streams");
-const { Buffer } = require("node:buffer");
-const fs = require("fs");
+const fs = require("node:fs");
 const crypto = require("node:crypto");
-const readline = require("readline");
+const readline = require("node:readline");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const dayjs = require("dayjs");
+const customParseFormat = require("dayjs/plugin/customParseFormat");
+const { cleanPath, secondsToHMS, getFieldsSql, getSplitStringFunction } = require("./utils");
+dayjs.extend(customParseFormat);
 const DATE_FORMAT = "YYYY-MM-DD HH:mm:ss.SSS";
 
-//NOTE: cleanPath function prevents access to the files or folders outside files directory
-const { cleanPath, secondsToHMS, getFieldsSql, getSplitStringFunction } = require("./utils");
-
 actionParameters.ExecutionResult = SUCCESS;
-
+actionParameters.recordsImported = 0;
 const startDate = new Date();
-let totalRecords = 0;
-let linesRead = 0;
-let mapping = [];
-let totalSize = 0;
-let bytesRead = 0;
 let sourceFile;
+let sourceMapping;
 let splitFunction;
-let lastPercentageRead = 0;
-let linesToSkip = 0;
-let maxLinesToRead = 0;
-
-// Assigning split function
-
-splitFunction = getSplitStringFunction(
-  actionParameters.sourceFormat === "Delimited",
-  actionParameters.sourceDelimiter,
-  actionParameters.sourceQuote,
-  actionParameters.mapping.fieldWidths
-);
-
-function printProgress(line) {
-  bytesRead += Buffer.from(line).length;
-  const percentageRead = (bytesRead / totalSize) * 100;
-  // Print every 10 percent
-  if (Math.floor(percentageRead) % 10 === 0 && Math.floor(percentageRead) > lastPercentageRead) {
-    logger.debug(`Percentage read: ${percentageRead.toFixed(2)}%`);
-    lastPercentageRead = Math.floor(percentageRead);
-  }
-}
+let linesToSkip;
+let maxLinesToRead;
+let linesRead = 0;
 
 function getTableColumns(fields) {
-  return fields.map((row, i) => {
-    const item = {
-      no: i,
-      name: row.field,
-      type: row.data_type,
-      mappingType: "0",
-      sourceFieldId: -1,
-    };
-    if (actionParameters.mapping && actionParameters.mapping.mapping && actionParameters.mapping.mapping[i]) {
-      item.mappingType = actionParameters.mapping.mapping[i].mappingType;
-      item.fieldName = actionParameters.mapping.mapping[i].fieldName;
-      item.dateFormat = actionParameters.mapping.mapping[i].dateFormat;
-      item.variable = actionParameters.mapping.mapping[i].variable;
+  const columns = fields
+    .map((field, index) => {
+      const mapping = sourceMapping.mapping[index] || {};
+      const mappingType = String(mapping.mappingType ?? "0");
+      if (!["0", "1", "2", "3", "4"].includes(mappingType)) throw new Error(`Invalid mapping for ${field.field}`);
+      const column = { ...field, ...mapping, mappingType };
+      if (mappingType === "1") {
+        column.sourceFieldId = sourceMapping.fieldNames.indexOf(mapping.fieldName);
+        if (column.sourceFieldId < 0) throw new Error(`Source field is missing: ${mapping.fieldName}`);
+      }
+      return column;
+    })
+    .filter((column) => column.mappingType !== "0");
+  if (!columns.length) throw new Error("No mapped target fields");
+  return columns;
+}
+
+function mapRow(columns, data) {
+  return columns.map((column) => {
+    let value;
+    if (column.mappingType === "1") {
+      if (column.sourceFieldId >= data.length) throw new Error(`Source field ${column.fieldName} is missing at line ${linesRead}`);
+      value = data[column.sourceFieldId];
+    } else if (column.mappingType === "2") {
+      value = Object.prototype.hasOwnProperty.call(workflowVariables, column.variable)
+        ? workflowVariables[column.variable]
+        : workflowParameters[column.variable];
+    } else if (column.mappingType === "3") value = linesRead;
+    else if (column.mappingType === "4") value = crypto.randomUUID();
+    if (value === undefined) value = null;
+    if (column.dateFormat && value != null && value !== "") {
+      const date = dayjs(value, column.dateFormat, true);
+      if (!date.isValid()) throw new Error(`Invalid date for ${column.field} at line ${linesRead}`);
+      value = date.format(DATE_FORMAT);
     }
-    if (item.mappingType === "1") {
-      // Mapped to source field
-      item.sourceFieldId = actionParameters.mapping.fieldNames.indexOf(item.fieldName);
-      if (item.sourceFieldId === -1) logger.debug(`Warning source field ${item.fieldName} is missing`);
-    }
-    return item;
+    return value;
   });
 }
 
-function assignVariables(tableColumns, dataRow) {
-  tableColumns
-    .filter((item1) => item1.mappingType !== "0") // Mapped to something
-    .map((item2, no) => {
-      // Adding no
-      return { ...item2, no };
-    })
-    .filter((item3) => item3.mappingType === "2") // Mapped to variable
-    .forEach((item4) => {
-      dataRow[item4.no] = workflowVariables[item4.variable] ? workflowVariables[item4.variable] : workflowParameters[item4.variable];
-    });
-}
-
-function getMapping(tableColumns) {
-  return tableColumns
-    .filter((item1) => item1.mappingType !== "0") // Mapped to field or variable
-    .map((item2, no) => {
-      // Adding no
-      return { ...item2, no };
-    })
-    .filter((item3) => item3.mappingType === "1") // Mapped to field
-    .map((item4) => {
-      return { no: item4.no, sourceFieldId: item4.sourceFieldId };
-    });
-}
-
-function getDateFormats(tableColumns) {
-  return tableColumns
-    .filter((item1) => item1.mappingType !== "0") // Mapped to something
-    .map((item2, no) => {
-      // Adding no
-      return { ...item2, no };
-    })
-    .filter((item3) => item3.dateFormat) // Has date format
-    .map((item4) => {
-      return { no: item4.no, dateFormat: item4.dateFormat };
-    });
-}
-
-function getRowNs(tableColumns) {
-  return tableColumns
-    .filter((item1) => item1.mappingType !== "0") // Mapped to something
-    .map((item2, no) => {
-      // Adding no
-      return { ...item2, no };
-    })
-    .filter((item3) => item3.mappingType === "3") // mapped to guid
-    .map((item4) => {
-      return item4.no;
-    });
-}
-
-function getGuids(tableColumns) {
-  return tableColumns
-    .filter((item1) => item1.mappingType !== "0") // Mapped to something
-    .map((item2, no) => {
-      // Adding no
-      return { ...item2, no };
-    })
-    .filter((item3) => item3.mappingType === "4") // mapped to RowNo
-    .map((item4) => {
-      return item4.no;
-    });
-}
-
-async function importPostres() {
-  let tableColumns = [];
-  let fieldNames = [];
-  const dataRow = [];
-
-  const connection = {
-    host: actionParameters.targetConnection.host,
-    port: Number(actionParameters.targetConnection.port),
-    user: actionParameters.targetConnection.username,
-    password: actionParameters.targetConnection.password,
-    database: actionParameters.targetConnection.database,
-  };
-
-  const pool = new pg.Pool(connection);
-  const client = await pool.connect();
-
+async function* readRows(columns) {
+  const input = fs.createReadStream(sourceFile);
+  const reader = readline.createInterface({ input, crlfDelay: Infinity });
+  let record = "";
+  let inQuote = false;
+  let continued = false;
+  let rowsRead = 0;
   try {
-    const fieldsQuery = getFieldsSql("postgres", actionParameters.targetTable);
-
-    const fields = await client.query(fieldsQuery);
-
-    logger.debug("importPostres");
-
-    tableColumns = getTableColumns(fields.rows);
-
-    // Populating mapping array
-    mapping = getMapping(tableColumns);
-
-    // Generating COPY statement only for mapped fields (mappingType !== "0")
-
-    fieldNames = tableColumns.filter((item1) => item1.mappingType !== "0").map((item2) => `"${item2.name}"`);
-
-    if (fieldNames.length === 0) throw new Error(`No Field names`);
-
-    const query = `COPY ${actionParameters.targetTable} (${fieldNames.join(",")}) FROM STDIN WITH CSV DELIMITER AS '\t'`;
-
-    const dataStream = client.query(from(query));
-
-    // Handle stream errors
-    dataStream.on("error", (err) => {
-      logger.error("COPY stream error:", err.message);
-    });
-
-    // Use a Promise to wait for stream finish
-    const dataPromise = new Promise((resolve, reject) => {
-      dataStream.on("finish", resolve);
-      dataStream.on("error", reject);
-    });
-
-    dataRow.length = fieldNames.length;
-
-    // Assigning variables values
-    assignVariables(tableColumns, dataRow);
-
-    // Populating date formats array
-    dateFormats = getDateFormats(tableColumns);
-
-    // Populating guids array
-    guids = getGuids(tableColumns);
-
-    // Populating RowNo array
-    rowNs = getRowNs(tableColumns);
-
-    //logger.error(JSON.stringify(dateFormats, null, 4));
-    //logger.error(JSON.stringify(tableColumns, null, 4));
-    //logger.error(JSON.stringify(dataRow, null, 4));
-    //logger.error(JSON.stringify(rowNs, null, 4));
-    //logger.error(JSON.stringify(guids, null, 4));
-
-    const rl = readline.createInterface({
-      input: fs.createReadStream(sourceFile, { highWaterMark: 64 * 1024 }), // default is 16KB
-      crlfDelay: Infinity,
-    });
-
-    const BUFFER_LIMIT = 5000;
-    let buffer = "";
-    let bufferedLines = 0;
-
-    try {
-      // Reading data line by line
-      for await (const line of rl) {
-        linesRead++;
-        if (linesRead > linesToSkip) {
-          data = splitFunction(line);
-
-          //Only copying data for the mapped fields
-          for (let i = 0; i < mapping.length; i++) dataRow[mapping[i].no] = data[mapping[i].sourceFieldId];
-
-          //Only copying data for the fields with date formats assigned
-          for (let i = 0; i < dateFormats.length; i++)
-            dataRow[dateFormats[i].no] = dayjs(dataRow[dateFormats[i].no], dataRow[dateFormats[i].dateFormat]).format(DATE_FORMAT);
-
-          // Assigning  guids
-          for (let i = 0; i < guids.length; i++) dataRow[guids[i]] = crypto.randomUUID();
-
-          // Assigning  RowNs
-          for (let i = 0; i < rowNs.length; i++) dataRow[rowNs[i]] = linesRead;
-
-          // Adding Data
-
-          buffer += `${dataRow.join("\t")}\n`;
-
-          if (++bufferedLines >= BUFFER_LIMIT) {
-            dataStream.write(buffer);
-            buffer = "";
-            bufferedLines = 0;
-          }
-          totalRecords++;
-          printProgress(line);
-          if (linesRead === maxLinesToRead + linesToSkip) break;
+    for await (const line of reader) {
+      linesRead++;
+      if (linesRead <= linesToSkip) continue;
+      record += (continued ? "\n" : "") + line;
+      if (actionParameters.sourceFormat === "Delimited" && actionParameters.sourceQuote) {
+        for (let index = 0; index < line.length; index++) {
+          if (line[index] !== actionParameters.sourceQuote) continue;
+          if (inQuote && line[index + 1] === actionParameters.sourceQuote) index++;
+          else inQuote = !inQuote;
         }
       }
-      if (buffer.length > 0) {
-        dataStream.write(buffer);
+      if (inQuote) {
+        continued = true;
+        continue;
       }
-    } catch (e) {
-      logger.error(e.message);
+      const values = mapRow(columns, splitFunction(record));
+      record = "";
+      continued = false;
+      yield values;
+      rowsRead++;
+      if (maxLinesToRead && rowsRead >= maxLinesToRead) break;
     }
-    dataStream.end();
-    await dataPromise;
+    if (inQuote) throw new Error(`Unterminated quoted field at line ${linesRead}`);
   } finally {
-    client.release();
+    reader.close();
+    input.destroy();
   }
-  await pool.end();
+}
+
+function quoteIdentifier(name, type) {
+  const value = String(name);
+  if (type === "mysql") return "`" + value.replace(/`/g, "``") + "`";
+  return '"' + value.replace(/"/g, '""') + '"';
+}
+
+function quoteTable(type) {
+  return actionParameters.targetTable
+    .split(".")
+    .map((part) => {
+      // Table selectors may already quote each component.
+      if ((part.startsWith('"') && part.endsWith('"')) || (part.startsWith("`") && part.endsWith("`")))
+        part = part.slice(1, -1).replace(/""/g, '"').replace(/``/g, "`");
+      if (!part) throw new Error("Invalid target table");
+      return quoteIdentifier(part, type);
+    })
+    .join(".");
+}
+
+function fieldsSql(type) {
+  // The metadata helper embeds the selected table in a SQL string literal.
+  const query = getFieldsSql(type, actionParameters.targetTable.replace(/'/g, "''"));
+  if (!query) throw new Error(`Unsupported database type: ${type}`);
+  return query;
+}
+
+function csvValue(value) {
+  if (value == null) return "";
+  // Quoting even empty strings distinguishes them from PostgreSQL CSV NULLs.
+  return '"' + String(value).replace(/"/g, '""') + '"';
+}
+
+async function importPostgres() {
+  const connection = actionParameters.targetConnection;
+  const pool = new pg.Pool({
+    host: connection.host,
+    port: Number(connection.port) || undefined,
+    user: connection.username,
+    password: connection.password,
+    database: connection.database,
+  });
+  let client;
+  try {
+    client = await pool.connect();
+    const fields = await client.query(fieldsSql("postgres"));
+    const columns = getTableColumns(fields.rows);
+    const names = columns.map((column) => quoteIdentifier(column.field, "postgres")).join(",");
+    const copy = client.query(from(`COPY ${quoteTable("postgres")} (${names}) FROM STDIN WITH (FORMAT csv, DELIMITER E'\\t')`));
+    let submitted = 0;
+    async function* csvRows() {
+      for await (const values of readRows(columns)) {
+        yield values.map(csvValue).join("\t") + "\n";
+        submitted++;
+      }
+    }
+    // pipeline handles backpressure, stream errors, and COPY cancellation.
+    await pipeline(Readable.from(csvRows()), copy);
+    actionParameters.recordsImported = submitted;
+  } finally {
+    try {
+      if (client) client.release();
+    } finally {
+      await pool.end();
+    }
+  }
 }
 
 async function importTypeORM() {
-  let tableColumns = [];
-  let parameters = [];
-  let fieldNames = [];
-  const dataRow = [];
-
-  const connection = {
+  const connection = actionParameters.targetConnection;
+  const dataSource = new typeorm.DataSource({
     name: "sql_import",
-    type: actionParameters.targetConnection.type,
-    host: actionParameters.targetConnection.host,
-    port: Number(actionParameters.targetConnection.port),
-    username: actionParameters.targetConnection.username,
-    password: actionParameters.targetConnection.password,
-    database: actionParameters.targetConnection.database,
-    options: {
-      instanceName: actionParameters.targetConnection.instanceName,
-      encrypt: false, // Use this if you're on Windows Azure
-    },
-  };
-
-  const dataSource = new typeorm.DataSource(connection);
-
-  // Testing connection
-  await dataSource.initialize();
-
-  const fieldsQuery = getFieldsSql(actionParameters.targetConnection.type, actionParameters.targetTable);
-
-  const fields = await dataSource.query(fieldsQuery);
-
-  tableColumns = getTableColumns(fields);
-
-  // Populating mapping array
-  mapping = getMapping(tableColumns);
-
-  // Generating insert statement only for mapped fields (mappingType !== "0")
-
-  // 1 List of fields
-  if (actionParameters.targetConnection.type === "mysql")
-    fieldNames = tableColumns.filter((item1) => item1.mappingType !== "0").map((item2) => "`" + item2.name + "`");
-  else fieldNames = tableColumns.filter((item1) => item1.mappingType !== "0").map((item2) => `"${item2.name}"`);
-
-  // 2 List of parameters
-  if (actionParameters.targetConnection.type === "postgres") parameters = fieldNames.map((field, i) => `$${i + 1}`);
-  else parameters = fieldNames.map((field) => "?");
-
-  // TO DO: Test with oracle
-
-  if (fieldNames.length === 0) throw new Error(`No Field names`);
-
-  const insertSQL = `INSERT INTO ${actionParameters.targetTable} (${fieldNames.join(",")}) VALUES (${parameters.join(",")}) `;
-
-  //logger.error(insertSQL);
-
-  dataRow.length = fieldNames.length;
-
-  // Assigning variables values
-  assignVariables(tableColumns, dataRow);
-
-  // Populating date formats array
-  dateFormats = getDateFormats(tableColumns);
-
-  // Populating guids array
-  guids = getGuids(tableColumns);
-
-  // Populating RowNo array
-  rowNs = getRowNs(tableColumns);
-
-  //logger.error(JSON.stringify(dateFormats, null, 4));
-  //logger.error(JSON.stringify(tableColumns, null, 4));
-  //logger.error(JSON.stringify(dataRow, null, 4));
-  //logger.error(JSON.stringify(rowNs, null, 4));
-  //logger.error(JSON.stringify(guids, null, 4));
-
-  //logger.debug(insertSQL);
-
-  const rl = readline.createInterface({
-    input: fs.createReadStream(sourceFile, { highWaterMark: 64 * 1024 }), // default is 16KB
-    crlfDelay: Infinity,
+    type: connection.type === "sqlite" ? "better-sqlite3" : connection.type,
+    host: connection.host,
+    port: Number(connection.port) || undefined,
+    username: connection.username,
+    password: connection.password,
+    database: connection.database,
   });
-
-  // Reading data line by line
-  for await (const line of rl) {
-    linesRead++;
-    if (linesRead > linesToSkip) {
-      data = splitFunction(line);
-
-      //Only copying data for the mapped fields
-      for (let i = 0; i < mapping.length; i++) dataRow[mapping[i].no] = data[mapping[i].sourceFieldId];
-
-      //Only copying data for the fields with date formats assigned
-      for (let i = 0; i < dateFormats.length; i++)
-        dataRow[dateFormats[i].no] = dayjs(dataRow[dateFormats[i].no], dataRow[dateFormats[i].dateFormat]).format(DATE_FORMAT);
-
-      // Assigning  guids
-      for (let i = 0; i < guids.length; i++) dataRow[guids[i]] = crypto.randomUUID();
-
-      // Assigning  RowNs
-      for (let i = 0; i < rowNs.length; i++) dataRow[rowNs[i]] = linesRead;
-
-      // Adding Data
-      try {
-        await dataSource.query(insertSQL, dataRow);
-        totalRecords++;
-      } catch (e) {
-        logger.error(e.message);
-        logger.error("Values:");
-        logger.error(JSON.stringify(dataRow, null, 4));
-      }
-
-      printProgress(line);
-      if (linesRead === maxLinesToRead + linesToSkip) break;
+  try {
+    await dataSource.initialize();
+    const fields = await dataSource.query(fieldsSql(connection.type));
+    const columns = getTableColumns(fields);
+    const names = columns.map((column) => quoteIdentifier(column.field, connection.type));
+    const placeholders = columns.map((column, index) => (connection.type === "oracle" ? `:${index + 1}` : "?"));
+    const insert = `INSERT INTO ${quoteTable(connection.type)} (${names.join(",")}) VALUES (${placeholders.join(",")})`;
+    for await (const values of readRows(columns)) {
+      const parameters = connection.type === "sqlite" ? values.map((value) => (typeof value === "boolean" ? Number(value) : value)) : values;
+      await dataSource.query(insert, parameters);
+      actionParameters.recordsImported++;
     }
+  } finally {
+    if (dataSource.isInitialized) await dataSource.destroy();
   }
-
-  await dataSource.destroy();
 }
 
-// SQL Server Functions
+function getSqlType(column) {
+  const type = String(column.data_type).toUpperCase();
+  const types = {
+    INT: sql.Int,
+    BIGINT: sql.BigInt,
+    SMALLINT: sql.SmallInt,
+    TINYINT: sql.TinyInt,
+    BIT: sql.Bit,
+    FLOAT: sql.Float,
+    REAL: sql.Real,
+    MONEY: sql.Money,
+    SMALLMONEY: sql.SmallMoney,
+    DATE: sql.Date,
+    DATETIME: sql.DateTime,
+    SMALLDATETIME: sql.SmallDateTime,
+    UNIQUEIDENTIFIER: sql.UniqueIdentifier,
+    XML: sql.Xml,
+    TEXT: sql.Text,
+    NTEXT: sql.NText,
+    IMAGE: sql.Image,
+  };
+  const lengthTypes = {
+    VARCHAR: sql.VarChar,
+    NVARCHAR: sql.NVarChar,
+    CHAR: sql.Char,
+    NCHAR: sql.NChar,
+    BINARY: sql.Binary,
+    VARBINARY: sql.VarBinary,
+  };
+  if (lengthTypes[type]) return lengthTypes[type](Number(column.field_length) > 0 ? Number(column.field_length) : sql.MAX);
+  if (["DECIMAL", "NUMERIC"].includes(type)) return sql.Decimal(Number(column.field_length) || 18, Number(column.field_scale) || 0);
+  const timeTypes = { TIME: sql.Time, DATETIME2: sql.DateTime2, DATETIMEOFFSET: sql.DateTimeOffset };
+  if (timeTypes[type]) return timeTypes[type](Number(column.field_scale ?? column.field_length ?? 7));
+  if (!types[type]) throw new Error(`Unsupported SQL Server data type: ${type}`);
+  return types[type];
+}
+
+function sqlServerValue(value, column) {
+  if (value == null) return null;
+  const type = String(column.data_type).toUpperCase();
+  if (type === "BIT") {
+    if ([true, 1, "1", "true"].includes(value)) return true;
+    if ([false, 0, "0", "false"].includes(value)) return false;
+    throw new Error(`Invalid bit value for ${column.field} at line ${linesRead}`);
+  }
+  if (["INT", "SMALLINT", "TINYINT", "FLOAT", "REAL", "MONEY", "SMALLMONEY", "DECIMAL", "NUMERIC"].includes(type)) {
+    const number = Number(value);
+    if (String(value).trim() === "" || !Number.isFinite(number)) throw new Error(`Invalid number for ${column.field} at line ${linesRead}`);
+    if (["INT", "SMALLINT", "TINYINT"].includes(type) && !Number.isInteger(number))
+      throw new Error(`Invalid integer for ${column.field} at line ${linesRead}`);
+    const significant = String(value)
+      .replace(/^[+-]/, "")
+      .split(/[eE]/)[0]
+      .replace(".", "")
+      .replace(/^0+|0+$/g, "").length;
+    if (
+      ["DECIMAL", "NUMERIC", "MONEY", "SMALLMONEY"].includes(type) &&
+      (significant > 15 || (Number.isInteger(number) && !Number.isSafeInteger(number)))
+    )
+      throw new Error(`Numeric precision exceeds the supported exact import range for ${column.field} at line ${linesRead}`);
+    if (["DECIMAL", "NUMERIC", "MONEY", "SMALLMONEY"].includes(type)) {
+      const parts = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(String(value).trim());
+      if (!parts || !(parts[2] || parts[3])) throw new Error(`Invalid decimal for ${column.field} at line ${linesRead}`);
+      const scale = ["MONEY", "SMALLMONEY"].includes(type) ? 4 : Number(column.field_scale) || 0;
+      const shift = scale + Number(parts[4] || 0) - (parts[3] || "").length;
+      if (Math.abs(shift) > 1000) throw new Error(`Unsupported decimal exponent for ${column.field}`);
+      const magnitude = BigInt(parts[2] + (parts[3] || "") || "0");
+      const factor = 10n ** BigInt(Math.abs(shift));
+      const exact = shift >= 0 ? magnitude * factor : (magnitude + factor / 2n) / factor;
+      const scaled = Math.abs(number * 10 ** scale);
+      const encoded = ["MONEY", "SMALLMONEY"].includes(type) ? Math.trunc(scaled) : Math.round(scaled);
+      if (!Number.isSafeInteger(encoded) || BigInt(encoded) !== exact)
+        throw new Error(`Numeric precision would be lost for ${column.field} at line ${linesRead}`);
+    }
+    return number;
+  }
+  if (type === "BIGINT") {
+    if (!/^[+-]?\d+$/.test(String(value))) throw new Error(`Invalid integer for ${column.field} at line ${linesRead}`);
+    return BigInt(value);
+  }
+  if (["DATE", "DATETIME", "SMALLDATETIME", "DATETIME2", "DATETIMEOFFSET", "TIME"].includes(type)) {
+    const date = new Date(type === "TIME" && typeof value === "string" ? `1970-01-01T${value}` : value);
+    if (!Number.isFinite(date.getTime())) throw new Error(`Invalid date for ${column.field} at line ${linesRead}`);
+    return date;
+  }
+  return value;
+}
 
 async function importSQLServer() {
-  let pool;
-  let rowIndex = 0;
-  let tableColumns = [];
-  const dataRow = [];
-
-  function getSqlType(dataType, fieldLength) {
-    switch (dataType) {
-      case "INT":
-        return sql.Int;
-      case "NVARCHAR":
-        return sql.NVarChar(fieldLength);
-      case "VARCHAR":
-        return sql.NVarChar(fieldLength);
-      default:
-        return sql.VarChar(255);
-    }
-  }
-
-  // SQL Server connection configuration
-  connection = {
-    user: actionParameters.targetConnection.username,
-    password: actionParameters.targetConnection.password,
-    server: actionParameters.targetConnection.host,
-    database: actionParameters.targetConnection.database,
-    options: {
-      encrypt: false, // Use this if you're on Windows Azure
-      validateConnection: false,
-      pool: {
-        max: 50,
-        min: 1,
-      },
-    },
-  };
-
-  if (actionParameters.targetConnection.instanceName)
-    connection.server = `${actionParameters.targetConnection.host}\\${actionParameters.targetConnection.instanceName}`;
-
-  pool = await sql.connect(connection);
-  const request = pool.request();
-  const fieldsQuery = getFieldsSql("mssql", actionParameters.targetTable);
-  const fields = await request.query(fieldsQuery);
-
-  tableColumns = getTableColumns(fields.recordset);
-
-  dataRow.length = tableColumns.length;
-
-  // Assigning variables values
-
-  tableColumns
-    .filter((item1) => item1.mappingType === "2") // Mapped to variable
-    .forEach((item2) => {
-      dataRow[item2.no] = workflowVariables[item2.variable] ? workflowVariables[item2.variable] : workflowParameters[item2.variable];
-    });
-
-  //logger.error(JSON.stringify(dataRow, null, 4));
-
-  // Populating mapping array
-
-  mapping = tableColumns
-    .filter((item1) => item1.sourceFieldId > -1)
-    .map((item) => {
-      return { no: item.no, sourceFieldId: item.sourceFieldId };
-    });
-
-  if (mapping.length === 0) throw new Error(`No Field names`);
-
-  // Populating Dateformat array
-
-  dateFormats = tableColumns
-    .map((item1, no) => {
-      // Adding no
-      return { ...item1, no };
-    })
-    .filter((item2) => item2.mappingType !== "0") // Mapped to field or variable
-    .filter((item3) => item3.dateFormat) // Has date format
-    .map((item4) => {
-      return { no: item4.no, dateFormat: item4.dateFormat };
-    });
-
-  // Populating Guids array
-  guids = tableColumns
-    .map((item1, no) => {
-      // Adding no
-      return { ...item1, no };
-    })
-    .filter((item2) => item2.mappingType !== "0") // Mapped to field or variable
-    .filter((item3) => item3.mappingType === "4") // Mapped to GUID
-    .map((item4) => {
-      return item4.no;
-    });
-
-  // Populating rowNs array
-  rowNs = tableColumns
-    .map((item1, no) => {
-      // Adding no
-      return { ...item1, no };
-    })
-    .filter((item2) => item2.mappingType !== "0") // Mapped to field or variable
-    .filter((item3) => item3.mappingType === "3") // Mapped to Recno
-    .map((item4) => {
-      return item4.no;
-    });
-
-  // Create a table object
-  const table = new sql.Table(actionParameters.targetTable);
-
-  // Define columns based on the retrieved table columns and types
-  tableColumns.forEach((column) => {
-    const sqlType = getSqlType(column.type);
-    table.columns.add(column.name, sqlType, { nullable: true });
+  const connection = actionParameters.targetConnection;
+  const pool = new sql.ConnectionPool({
+    user: connection.username,
+    password: connection.password,
+    server: connection.host,
+    database: connection.database,
+    port: Number(connection.port) || undefined,
+    options: { encrypt: false, ...(connection.instanceName ? { instanceName: connection.instanceName } : {}) },
+    pool: { max: 1, min: 0 },
   });
-
-  const rl = readline.createInterface({
-    input: fs.createReadStream(sourceFile, { highWaterMark: 64 * 1024 }), // default is 16KB
-    crlfDelay: Infinity,
-  });
-
-  // Reading data line by line
-  for await (const line of rl) {
-    linesRead++;
-    if (linesRead > linesToSkip) {
-      rowIndex++;
-      data = splitFunction(line);
-
-      //Only copying data for the mapped fields
-      for (let i = 0; i < mapping.length; i++) dataRow[mapping[i].no] = data[mapping[i].sourceFieldId];
-
-      //Only assign data for the fields with date formats assigned
-      for (let i = 0; i < dateFormats.length; i++)
-        dataRow[dateFormats[i].no] = dayjs(dataRow[dateFormats[i].no], dataRow[dateFormats[i].dateFormat]).format(DATE_FORMAT);
-
-      // Assigning  guids
-      for (let i = 0; i < guids.length; i++) dataRow[guids[i]] = crypto.randomUUID();
-
-      // Assigning  RowNs
-      for (let i = 0; i < rowNs.length; i++) dataRow[rowNs[i]] = linesRead.toString();
-
-      //logger.error(JSON.stringify(dataRow, null, 4));
-
-      table.rows.add(...dataRow);
-      if (rowIndex === 10000) {
-        const result = await request.bulk(table);
-        totalRecords = totalRecords + result.rowsAffected;
-        rowIndex = 0;
-        table.rows.length = 0;
-      }
-
-      printProgress(line);
-      if (linesRead === maxLinesToRead + linesToSkip) break;
+  try {
+    await pool.connect();
+    const request = pool.request();
+    const fields = await request.query(fieldsSql("mssql"));
+    const columns = getTableColumns(fields.recordset);
+    const table = new sql.Table(actionParameters.targetTable);
+    for (const column of columns) table.columns.add(column.field, getSqlType(column), { nullable: column.not_null !== "Yes" });
+    async function flush() {
+      const count = table.rows.length;
+      await request.bulk(table);
+      actionParameters.recordsImported += count;
+      table.rows.length = 0;
     }
+    for await (const values of readRows(columns)) {
+      table.rows.add(...values.map((value, index) => sqlServerValue(value, columns[index])));
+      if (table.rows.length >= 10000) await flush();
+    }
+    if (table.rows.length) await flush();
+  } finally {
+    await pool.close();
   }
-
-  if (table.rows.length > 0) {
-    const result = await request.bulk(table);
-    totalRecords = totalRecords + result.rowsAffected;
-  }
-  await pool.close();
 }
 
 try {
-  // Safety checks
-  if (!actionParameters.mapping) throw new Error(`Missing Mapping`);
+  if (!actionParameters.mapping) throw new Error("Missing Mapping");
+  sourceMapping = typeof actionParameters.mapping === "string" ? JSON.parse(actionParameters.mapping) : actionParameters.mapping;
+  if (!sourceMapping || !Array.isArray(sourceMapping.mapping) || !Array.isArray(sourceMapping.fieldNames)) throw new Error("Invalid Mapping");
+  if (!["Delimited", "Fixed"].includes(actionParameters.sourceFormat)) throw new Error("Invalid source file format");
+  if (actionParameters.sourceFormat === "Delimited") {
+    if (typeof actionParameters.sourceDelimiter !== "string" || actionParameters.sourceDelimiter.length !== 1)
+      throw new Error("Delimiter must be one character");
+    if (actionParameters.sourceQuote && (typeof actionParameters.sourceQuote !== "string" || actionParameters.sourceQuote.length !== 1))
+      throw new Error("Quote must be one character");
+  } else if (
+    !Array.isArray(sourceMapping.fieldWidths) ||
+    !sourceMapping.fieldWidths.length ||
+    sourceMapping.fieldWidths.some((width) => !Number.isSafeInteger(Number(width)) || Number(width) < 1)
+  )
+    throw new Error("Invalid fixed field widths");
+  linesToSkip = Number(actionParameters.linesToSkip ?? 0);
+  maxLinesToRead = Number(actionParameters.maxLinesToRead ?? 0);
+  if (![linesToSkip, maxLinesToRead].every((value) => Number.isSafeInteger(value) && value >= 0))
+    throw new Error("Line limits must be non-negative integers");
+  if (!["sqlite", "mysql", "postgres", "mssql", "oracle"].includes(actionParameters.targetConnection?.type))
+    throw new Error("Invalid target connection type");
+  if (typeof actionParameters.targetTable !== "string" || !actionParameters.targetTable.trim()) throw new Error("Missing target table");
   sourceFile = cleanPath(actionParameters.sourceFile);
-  if (!fs.existsSync(sourceFile)) throw new Error(`File ${sourceFile} not found`);
-
-  if (typeof actionParameters.mapping === "string") actionParameters.mapping = JSON.parse(actionParameters.mapping);
-
-  // File size
-  totalSize = fs.statSync(sourceFile).size;
-
-  linesToSkip = Number(actionParameters.linesToSkip);
-  maxLinesToRead = Number(actionParameters.maxLinesToRead);
-
-  logger.debug(`Loading data from ${sourceFile}`);
-
-  if (linesToSkip > 0) logger.debug(`Skipping first ${linesToSkip} line(s)`);
-  if (maxLinesToRead > 0) logger.debug(`Reading up to ${maxLinesToRead} line(s)`);
-
-  if (actionParameters.targetConnection.type === "mssql") await importSQLServer();
-  else if (actionParameters.targetConnection.type === "postgres") await importPostres();
+  if (!fs.statSync(sourceFile).isFile()) throw new Error("Source must be a file");
+  splitFunction = getSplitStringFunction(
+    actionParameters.sourceFormat === "Delimited",
+    actionParameters.sourceDelimiter,
+    actionParameters.sourceQuote,
+    sourceMapping.fieldWidths?.map(Number),
+  );
+  if (actionParameters.targetConnection.type === "postgres") await importPostgres();
+  else if (actionParameters.targetConnection.type === "mssql") await importSQLServer();
   else await importTypeORM();
-
-  actionParameters.recordsImported = totalRecords;
-
-  const endDate = new Date();
-  const seconds = Math.abs(startDate - endDate) / 1000;
-
-  logger.debug("Import completed");
-  logger.debug(`Number of lines read ${linesRead}`);
-  logger.debug(`Number of records imported ${totalRecords}`);
-  logger.debug(`Records per second ${(totalRecords / seconds).toFixed(2)}`);
-  logger.debug(`Time taken ${secondsToHMS(seconds)}`);
+  logger.debug(`Import completed: ${actionParameters.recordsImported} records in ${secondsToHMS((Date.now() - startDate.getTime()) / 1000)}`);
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;
@@ -608,5 +359,4 @@ try {
   logger.error(e.message);
   logger.error(e.stack.replace(e.message, ""));
 }
-
 return actionParameters.ExecutionResult;

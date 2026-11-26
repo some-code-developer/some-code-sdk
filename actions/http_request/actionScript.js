@@ -1,36 +1,46 @@
 const fs = require("fs");
 const fetch = require("node-fetch");
+const { URL } = require("node:url");
 const util = require("util");
 const streamPipeline = util.promisify(require("stream").pipeline);
 
 //NOTE: cleanPath function prevents access to the files or folders outside files directory
 const { cleanPath } = require("./utils");
 
+function isChecked(value) {
+  return value === true || value === "true" || value === 1 || value === "1";
+}
+
 actionParameters.ExecutionResult = SUCCESS;
 try {
   const request = { method: actionParameters.method };
 
   let url = actionParameters.url;
-  if (actionParameters.addQuery == "true") url = url + "?" + actionParameters.query;
-  if (actionParameters.addHeader == "true") request.header = actionParameters.header;
-  if (actionParameters.addBody == "true") request.body = actionParameters.body;
+  if (isChecked(actionParameters.addQuery)) {
+    const parsedUrl = new URL(url);
+    const query = actionParameters.query.replace(/^\?/, "");
+    parsedUrl.search += (parsedUrl.search && query ? "&" : "") + query;
+    url = parsedUrl.toString();
+  }
+  if (isChecked(actionParameters.addHeader))
+    request.headers = typeof actionParameters.header === "string" ? JSON.parse(actionParameters.header) : actionParameters.header;
+  if (isChecked(actionParameters.addBody)) request.body = actionParameters.body;
 
   const response = await fetch(url, request);
   actionParameters.responseStatus = response.status;
   actionParameters.responseStatusText = response.statusText;
-  if (response.status !== 200) throw new Error(response.statusText);
+  actionParameters.responseHeader = JSON.stringify(Object.fromEntries(response.headers));
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`.trim());
 
-  actionParameters.responseHeaders = response.headers;
-
-  if (actionParameters.responseFileSave == "true") {
+  if (isChecked(actionParameters.responseFileSave)) {
     const file = cleanPath(actionParameters.responseFile);
-    if (actionParameters.responseType === "JSON") await streamPipeline(JSON.stringify(response.body), fs.createWriteStream(file));
-    if (actionParameters.responseType === "TEXT") await streamPipeline(response.text(), fs.createWriteStream(file));
+    if (actionParameters.responseType === "JSON") await fs.promises.writeFile(file, JSON.stringify(await response.json()));
+    if (actionParameters.responseType === "TEXT") await fs.promises.writeFile(file, await response.text());
     if (actionParameters.responseType === "BINARY") await streamPipeline(response.body, fs.createWriteStream(file));
   } else {
-    if (actionParameters.responseType === "JSON") actionParameters.responseBody = JSON.stringify(response.body);
+    if (actionParameters.responseType === "JSON") actionParameters.responseBody = JSON.stringify(await response.json());
     if (actionParameters.responseType === "TEXT") actionParameters.responseBody = await response.text();
-    if (actionParameters.responseType === "BINARY") actionParameters.responseBody = await response.body;
+    if (actionParameters.responseType === "BINARY") actionParameters.responseBody = await response.buffer();
   }
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;

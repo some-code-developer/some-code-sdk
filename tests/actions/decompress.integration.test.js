@@ -2,11 +2,11 @@ const os = require("node:os");
 const fs = require("fs");
 const sevenBin = require("7zip-bin");
 const Seven = require("node-7z");
-const path = require("path");
+const nodePath = require("node:path");
 
 //NOTE: Calculating path to zip
 let pathTo7zip = "";
-if (sevenBin.path7za.includes("snapshot")) pathTo7zip = path.basename(sevenBin.path7za);
+if (sevenBin.path7za.includes("snapshot")) pathTo7zip = nodePath.basename(sevenBin.path7za);
 else pathTo7zip = sevenBin.path7za.replace("app.asar", "app.asar.unpacked");
 
 const executeAction = require("../../utils/action_execute.js");

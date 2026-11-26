@@ -1,27 +1,26 @@
-const fetch = require('node-fetch');
+const fetch = require("node-fetch");
 
 actionParameters.ExecutionResult = SUCCESS;
 
-// Telegram API endpoint for sending messages
-const apiUrl = `https://api.telegram.org/bot${actionParameters.connection.password}/sendMessage`;
-
-// Prepare the message payload
-const messagePayload = {
-  chat_id: actionParameters.chatId,
-  text: actionParameters.message,
-};
-
 try {
+  const apiUrl = `https://api.telegram.org/bot${actionParameters.connection.password}/sendMessage`;
+  const messagePayload = {
+    chat_id: actionParameters.chatId,
+    text: actionParameters.message,
+  };
+
   // Send the message using fetch
   const response = await fetch(apiUrl, {
-    method: 'POST',
+    method: "POST",
     headers: {
-      'Content-Type': 'application/json',
+      "Content-Type": "application/json",
     },
     body: JSON.stringify(messagePayload),
   });
 
-  if (response.status !== 200) throw new Error(`Failed to send message to Telegram: ${response.status} ${response.statusText}`);
+  const result = await response.json();
+  if (!response.ok || result.ok !== true)
+    throw new Error(result.description || `Failed to send message to Telegram: ${response.status} ${response.statusText}`);
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;

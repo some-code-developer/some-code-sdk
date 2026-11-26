@@ -1,311 +1,263 @@
 const Imap = require("node-imap");
-const path = require("path");
-const fs = require("fs");
+const path = require("node:path");
+const fs = require("node:fs");
 const crypto = require("node:crypto");
-
 const { Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const { Buffer } = require("node:buffer");
-
-// Documentation
-// https://www.npmjs.com/package/node-imap
-
-// This is a very complex action so it might have errors
-
-//NOTE: cleanPath function prevents access to the files or folders outside files directory
 const { cleanPath } = require("./utils");
-const { it } = require("node:test");
 
 actionParameters.ExecutionResult = SUCCESS;
 
-function checkRegExpr(enabled, expr) {
-  if (!enabled) return () => true;
-  const regExp = new RegExp(expr);
-  return (value) => regExp.test(value);
+function isChecked(value) {
+  return value === true || value === "true" || value === 1 || value === "1";
 }
 
-function toUpper(thing) {
-  return thing && thing.toUpperCase ? thing.toUpperCase() : thing;
+function checkRegExpr(enabled, expression) {
+  if (!isChecked(enabled)) return () => true;
+  const regex = new RegExp(expression);
+  return (value) => regex.test(value);
 }
 
-// Message filters
-const checkSenderFilter = checkRegExpr(actionParameters.checkSender == "true", actionParameters.senderRegx);
-const checkSubjectFilter = checkRegExpr(actionParameters.checkSubject == "true", actionParameters.subjectRegx);
-const checkRecipientFilter = checkRegExpr(actionParameters.checkRecipient == "true", actionParameters.recipientRegx);
-const checkAttachmentsFilter = checkRegExpr(actionParameters.checkAttachment == "true", actionParameters.attachmentRegx);
-
-// Filter for saving Attachments
-const checkAttachmentFilter = checkRegExpr(actionParameters.saveAttachmentUseRegEx == "true", actionParameters.saveAttachmentRegEx);
-
-function checkFilter(sender, subject, recipient, attachments) {
-  logger.error(`Tests1: ` + (actionParameters.checkAttachment == "false"));
-  //logger.error(`Tests2: ` + attachments.some((attachment) => checkAttachmentsFilter(attachment.params.filename)))
-  //logger.error(`Tests3: ` + attachments.some((attachment) => attachment.params && checkAttachmentsFilter(attachment.params.filename)))
-
-  return (
-    checkSenderFilter(sender) &&
-    checkSubjectFilter(subject) &&
-    checkRecipientFilter(recipient) &&
-    (attachments.length === 0 ||
-      actionParameters.checkAttachment == "false" ||
-      attachments.some((attachment) => attachment.params && checkAttachmentsFilter(attachment.params.filename)))
-  );
+function attachmentName(part) {
+  return part.disposition?.params?.filename || part.params?.filename || part.params?.name || "";
 }
 
-function buildAttMessageFunction(attachment) {
-  const filename = attachment.params.name;
-  const { encoding } = attachment;
-  const { id } = attachment;
-  const { attachmentFolder } = attachment;
-
-  return function (msg, seqno) {
-    msg.on("body", (stream, info) => {
-      // writing attachment
-      // Create a write stream so that we can stream the attachment to file;
-      logger.debug(`${id} - Saving attachment: ${filename}, ${JSON.stringify(info)}`);
-      // Creating directory
-      const directory = path.resolve(attachmentFolder, id);
-      if (!fs.existsSync(directory)) fs.mkdirSync(directory, { recursive: true });
-      const actualfile = path.resolve(directory, filename);
-      const writeStream = fs.createWriteStream(actualfile);
-      writeStream.on("finish", () => logger.debug(`${id} - Done saving file ${filename}`));
-      // stream.pipe(writeStream); this would write base64 data to the file.
-      // so we decode during streaming using
-      if (toUpper(encoding) === "BASE64") {
-        // the stream is base64 encoded, so here the stream is decode on the fly and piped to the write stream (file)
-        let remainder = "";
-        const decoder = new Transform({
-          transform(chunk, encoding, callback) {
-            const data = remainder + chunk.toString("ascii").replace(/\s/g, "");
-            const completeLength = data.length - (data.length % 4);
-            remainder = data.slice(completeLength);
-            callback(null, Buffer.from(data.slice(0, completeLength), "base64"));
-          },
-          flush(callback) {
-            callback(null, Buffer.from(remainder, "base64"));
-          },
-        });
-        stream.pipe(decoder).pipe(writeStream);
-      } else {
-        // here we have none or some other decoding streamed directly to the file which renders it useless probably
-        stream.pipe(writeStream);
-      }
-    });
-  };
-}
-
-function findAttachmentParts(struct, attachments) {
-  attachments = attachments || [];
-  for (let i = 0, len = struct.length; i < len; ++i) {
-    if (Array.isArray(struct[i])) {
-      findAttachmentParts(struct[i], attachments);
-    } else if (struct[i].disposition && ["INLINE", "ATTACHMENT"].indexOf(toUpper(struct[i].disposition.type)) > -1) {
-      attachments.push(struct[i]);
-    }
+function findAttachmentParts(struct, attachments = []) {
+  for (const part of struct || []) {
+    if (Array.isArray(part)) findAttachmentParts(part, attachments);
+    else if (part && ["INLINE", "ATTACHMENT"].includes(String(part.disposition?.type).toUpperCase())) attachments.push(part);
   }
   return attachments;
 }
 
-function getMessage() {
-  const p = new Promise((resolve, reject) => {
-    const parameters = {
-      user: actionParameters.connection.user,
-      password: actionParameters.connection.password,
-      host: actionParameters.connection.host,
-      port: actionParameters.connection.port,
-      tls: actionParameters.connection.usetls,
-      autotls: "always",
-      tlsOptions: {
-        rejectUnauthorized: false,
-      },
-      authTimeout: 3000,
-    };
+function attachmentPath(directory, filename) {
+  if (
+    typeof filename !== "string" ||
+    !filename ||
+    filename === "." ||
+    filename === ".." ||
+    /[\\/\x00]/.test(filename) ||
+    path.win32.isAbsolute(filename)
+  )
+    throw new Error(`Invalid attachment filename: ${filename}`);
+  const file = path.resolve(directory, filename);
+  if (path.dirname(file) !== path.resolve(directory)) throw new Error(`Invalid attachment filename: ${filename}`);
+  return file;
+}
 
-    const imap = new Imap(parameters);
+function createDecoder(encoding) {
+  const type = String(encoding || "7BIT").toUpperCase();
+  if (["7BIT", "8BIT", "BINARY"].includes(type)) return null;
+  if (!["BASE64", "QUOTED-PRINTABLE"].includes(type)) throw new Error(`Unsupported attachment encoding: ${encoding}`);
+  let remainder = "";
+  function decode(data) {
+    if (type === "BASE64") return Buffer.from(data, "base64");
+    return Buffer.from(
+      data.replace(/=\r?\n/g, "").replace(/=([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+      "latin1",
+    );
+  }
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      let data = remainder + chunk.toString("latin1");
+      let completeLength;
+      if (type === "BASE64") {
+        data = data.replace(/\s/g, "");
+        completeLength = data.length - (data.length % 4);
+      } else {
+        const lastEquals = data.lastIndexOf("=");
+        completeLength = lastEquals >= 0 && data.length - lastEquals < 3 ? lastEquals : data.length;
+      }
+      remainder = data.slice(completeLength);
+      callback(null, decode(data.slice(0, completeLength)));
+    },
+    flush(callback) {
+      callback(null, decode(remainder));
+    },
+  });
+}
 
-    imap.once("error", (err) => reject(err));
+function callImap(imap, method, ...args) {
+  return new Promise((resolve, reject) => {
+    imap[method](...args, (error, result) => (error ? reject(error) : resolve(result)));
+  });
+}
 
-    imap.once("ready", () => imapReady());
-    imap.connect();
-
-    function failed(message) {
-      imap.end();
-      reject(new Error(message));
-    }
-
-    function imapReady() {
-      function saveMessage(uid, messageId, prefix) {
-        const f = imap.fetch(uid, {
-          bodies: [""],
-          struct: true,
+// Register attributes and body listeners together; either event may arrive first.
+function fetchMessages(imap, uids, bodies, readBody, activeStreams) {
+  return new Promise((resolve, reject) => {
+    const messages = [];
+    const request = imap.fetch(uids, { bodies, struct: true });
+    request.once("error", reject);
+    request.on("message", (message, seq) => {
+      const pending = new Promise((resolveMessage, rejectMessage) => {
+        let attributes;
+        const bodyTasks = [];
+        message.on("attributes", (value) => {
+          attributes = value;
         });
-        f.on("message", (msg, seqno) => {
-          msg.on("body", (stream, info) => {
-            const messageFolder = cleanPath(actionParameters.messageFolder);
-            const filename = path.resolve(messageFolder, `msg-${messageId}.eml`);
-            const writeStream = fs.createWriteStream(filename);
-            logger.debug(`${prefix} Saving message into ${filename}`);
-            writeStream.on("finish", () => logger.debug(`${messageId} - Done writing message to file ${filename}`));
-            stream.pipe(writeStream);
-          });
+        message.once("error", rejectMessage);
+        message.on("body", (stream, info) => {
+          activeStreams.add(stream);
+          stream.once("close", () => activeStreams.delete(stream));
+          stream.once("error", rejectMessage);
+          try {
+            const task = Promise.resolve(readBody(stream, info));
+            task.catch(rejectMessage);
+            bodyTasks.push(task);
+          } catch (error) {
+            rejectMessage(error);
+          }
         });
-      }
-
-      function finishMessage(action, uid, actionBox, prefix) {
-        if (action === "MAR") {
-          imap.addFlags(uid, ["\\Seen"], (err) => {
-            if (err) return failed(`${prefix} Failed to mark as read! ${err}`);
-            else logger.debug(`${prefix} Marked as read!`);
-          });
-        }
-
-        if (action === "DM") {
-          imap.addFlags(uid, ["\\Deleted"], (err) => {
-            if (err) return failed(`${prefix} Failed to mark as deleted! ${err}`);
-            else logger.debug(`${prefix} Marked as deleted!`);
-          });
-        }
-
-        if (action === "MTF") {
-          imap.move(uid, actionBox, (err) => {
-            if (err) return failed(`${prefix} Failed to move to folder: ${actionBox}, ${err}`);
-            else logger.debug(`${prefix} Moved to folder: ${actionBox}`);
-          });
-        }
-      }
-
-      function processAttachments(prefix, attachments, attrs, messageId) {
-        logger.debug(`${prefix} Has attachments: #${attachments.length}`);
-        for (let i = 0, len = attachments.length; i < len; ++i) {
-          const attachment = attachments[i];
-          // Save attachments selected
-          if (actionParameters.saveAttachments == "true" && checkAttachmentFilter(attachment.params.filename)) {
-            /* This is how each attachment looks like {
-            partID: '2',
-            type: 'application',
-            subtype: 'octet-stream',
-            params: { name: 'file-name.ext' },
-            id: null,
-            description: null,
-            encoding: 'BASE64',
-            size: 44952,
-            md5: null,
-            disposition: { type: 'ATTACHMENT', params: { filename: 'file-name.ext' } },
-            language: null
-          }
-        */
-            if (attachment.params.name) {
-              // some parameters have no names
-              logger.debug(`${prefix} Fetching attachment ${attachment.params.name}`);
-              const f = imap.fetch(attrs.uid, {
-                // do not use imap.seq.fetch here
-                bodies: [attachment.partID],
-                struct: true,
-              });
-              // build function to process attachment message
-              attachment.id = messageId;
-              const attachmentFolder = cleanPath(actionParameters.attachmentFolder);
-              attachment.attachmentFolder = attachmentFolder;
-              f.on("message", buildAttMessageFunction(attachment));
-            }
-          }
-        }
-      }
-
-      imap.openBox(actionParameters.box, false, (err, box) => {
-        if (err) return failed(`Failed to open ${actionParameters.box}, ${err} `);
-
-        // Search email
-        imap.search([actionParameters.what], (err, results) => {
-          if (err) return failed(`Search failed ${actionParameters.what}, ${err}`);
-
-          if (results.length === 0) return failed(`Nothing to fetch`);
-
-          const checkMaxMessages = actionParameters.checkMaxMessages == "true";
-          const maxMessages = Number(actionParameters.maxMessages);
-
-          if (checkMaxMessages && maxMessages < results.length) results.length = maxMessages;
-
-          logger.debug(`Messages to fetch: ${results.length}`);
-
-          // Fetch results
-          const f = imap.fetch(results, {
-            bodies: ["HEADER.FIELDS (FROM TO SUBJECT DATE)"],
-            struct: true,
-          });
-
-          f.on("message", (msg, seqno) => {
-            const messageId = crypto.randomUUID();
-            logger.debug(`${messageId} - Message #${seqno}`);
-            const prefix = `${messageId} - ${seqno}`;
-            msg.on("body", (stream, info) => {
-              let buffer = "";
-              stream.on("data", (chunk) => (buffer += chunk.toString("utf8")));
-
-              stream.once("end", () => {
-                const headers = Imap.parseHeader(buffer);
-                const recipient = headers.to.toString();
-                const sender = headers.from.toString();
-                const subject = headers.subject.toString();
-                const date = headers.date.toString();
-                const body = buffer.toString();
-                // what if message has no attributes?
-                msg.once("attributes", (attrs) => {
-                  let attachments = [];
-                  attachments = findAttachmentParts(attrs.struct, attachments);
-
-                  logger.error(`Start`);
-
-                  // Checking filters
-                  if (!checkFilter(sender, subject, recipient, attachments)) return;
-
-                  logger.error(`End`);
-
-                  actionParameters.messageId = messageId;
-                  actionParameters.seqno = seqno;
-                  actionParameters.uid = attrs.uid;
-                  actionParameters.recipient = recipient;
-                  actionParameters.sender = sender;
-                  actionParameters.subject = subject;
-                  actionParameters.date = date;
-                  actionParameters.body = body;
-
-                  actionParameters.attachmentsCount = attachments.length;
-
-                  // Save messages selected
-                  if (actionParameters.saveMessages == "true") saveMessage(attrs.uid, messageId, prefix);
-
-                  // Save Attachments selected
-                  if (actionParameters.saveAttachments == "true") processAttachments(prefix, attachments, attrs, messageId);
-                  // Completing message processing
-                  finishMessage(actionParameters.action, attrs.uid, actionParameters.actionBox, prefix);
-                }); // attributes
-              }); // stream
-            });
-            msg.once("end", () => logger.debug(`${prefix} Finished email`));
-          });
-
-          f.once("error", (err) => logger.error(`Fetch error: ${err}`));
-
-          f.once("end", () => {
-            logger.debug(`Done fetching all messages!`);
-            imap.closeBox((err) => {
-              if (err) logger.error(`Close error: ${err}`);
-              resolve();
-              imap.end();
-            });
-          });
+        message.once("end", () => {
+          if (!bodyTasks.length) return rejectMessage(new Error("Message body is missing"));
+          Promise.all(bodyTasks).then((values) => resolveMessage({ attributes, seq, bodies: values }), rejectMessage);
         });
       });
-
-      // Promise end
-    }
+      pending.catch(reject);
+      messages.push(pending);
+    });
+    request.once("end", () => {
+      if (!messages.length) return reject(new Error("Fetch returned no messages"));
+      Promise.all(messages).then(resolve, reject);
+    });
   });
+}
 
-  return p;
+async function readHeader(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function processMessages(imap, activeStreams, filters) {
+  await callImap(imap, "openBox", actionParameters.box, false);
+  let uids = await callImap(imap, "search", [actionParameters.what]);
+  if (!uids.length) throw new Error("Nothing to fetch");
+  if (isChecked(actionParameters.checkMaxMessages)) uids = uids.slice(0, Number(actionParameters.maxMessages));
+  const messages = await fetchMessages(
+    imap,
+    uids,
+    ["HEADER.FIELDS (FROM TO SUBJECT DATE)", "TEXT"],
+    async (stream, info) => ({
+      section: String(info.which).toUpperCase(),
+      text: await readHeader(stream),
+    }),
+    activeStreams,
+  );
+
+  for (const message of messages) {
+    const attrs = message.attributes;
+    if (attrs?.uid == null) throw new Error("Message UID is missing");
+    const header = message.bodies.find((value) => value.section.startsWith("HEADER"));
+    const text = message.bodies.find((value) => value.section === "TEXT");
+    if (!header || !text) throw new Error("Message header or text section is missing");
+    const body = text.text;
+    const headers = Imap.parseHeader(header.text);
+    const recipient = (headers.to || []).toString();
+    const sender = (headers.from || []).toString();
+    const subject = (headers.subject || []).toString();
+    const date = (headers.date || []).toString();
+    const attachments = findAttachmentParts(attrs.struct);
+    if (
+      !filters.sender(sender) ||
+      !filters.subject(subject) ||
+      !filters.recipient(recipient) ||
+      (isChecked(actionParameters.checkAttachment) && !attachments.some((part) => filters.attachment(attachmentName(part))))
+    )
+      continue;
+
+    const messageId = crypto.randomUUID();
+    actionParameters.messageId = messageId;
+    actionParameters.seq = message.seq;
+    actionParameters.uid = attrs.uid;
+    actionParameters.recipient = recipient;
+    actionParameters.sender = sender;
+    actionParameters.subject = subject;
+    actionParameters.date = date;
+    actionParameters.body = body;
+    actionParameters.attachmentsCount = attachments.length;
+
+    if (isChecked(actionParameters.saveMessages)) {
+      const directory = cleanPath(actionParameters.messageFolder);
+      await fs.promises.mkdir(directory, { recursive: true });
+      const file = path.resolve(directory, `msg-${messageId}.eml`);
+      await fetchMessages(imap, attrs.uid, [""], (stream) => pipeline(stream, fs.createWriteStream(file, { flags: "wx" })), activeStreams);
+    }
+    if (isChecked(actionParameters.saveAttachments)) {
+      for (const attachment of attachments) {
+        const filename = attachmentName(attachment);
+        if (!filename || !filters.saveAttachment(filename)) continue;
+        if (!attachment.partID) throw new Error(`Attachment part ID is missing: ${filename}`);
+        const directory = path.resolve(cleanPath(actionParameters.attachmentFolder), messageId);
+        const file = attachmentPath(directory, filename);
+        const decoder = createDecoder(attachment.encoding);
+        await fs.promises.mkdir(directory, { recursive: true });
+        await fetchMessages(
+          imap,
+          attrs.uid,
+          [attachment.partID],
+          (stream) => {
+            const output = fs.createWriteStream(file, { flags: "wx" });
+            return decoder ? pipeline(stream, decoder, output) : pipeline(stream, output);
+          },
+          activeStreams,
+        );
+      }
+    }
+    // Apply destructive actions only after all files for this message are saved.
+    if (actionParameters.action === "MAR") await callImap(imap, "addFlags", attrs.uid, ["\\Seen"]);
+    else if (actionParameters.action === "DM") {
+      await callImap(imap, "addFlags", attrs.uid, ["\\Deleted"]);
+      if (typeof imap.serverSupports === "function" && imap.serverSupports("UIDPLUS")) await callImap(imap, "expunge", attrs.uid);
+    } else if (actionParameters.action === "MTF") await callImap(imap, "move", attrs.uid, actionParameters.actionBox);
+  }
+  await callImap(imap, "closeBox", false);
+}
+
+async function getMessage(filters) {
+  const activeStreams = new Set();
+  const imap = new Imap({
+    user: actionParameters.connection.user,
+    password: actionParameters.connection.password,
+    host: actionParameters.connection.host,
+    port: actionParameters.connection.port,
+    tls: isChecked(actionParameters.connection.usetls),
+    autotls: "always",
+    authTimeout: 3000,
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      imap.on("error", reject);
+      imap.once("end", () => reject(new Error("IMAP connection ended before processing completed")));
+      imap.once("close", () => reject(new Error("IMAP connection closed before processing completed")));
+      imap.once("ready", () => {
+        processMessages(imap, activeStreams, filters).then(resolve, reject);
+      });
+      imap.connect();
+    });
+  } finally {
+    for (const stream of activeStreams) stream.destroy();
+    imap.end();
+  }
 }
 
 try {
-  await getMessage();
+  if (
+    isChecked(actionParameters.checkMaxMessages) &&
+    (!Number.isSafeInteger(Number(actionParameters.maxMessages)) || Number(actionParameters.maxMessages) < 1)
+  )
+    throw new Error("Max Messages must be a positive integer");
+  if (!["DN", "MAR", "DM", "MTF"].includes(actionParameters.action || "DN")) throw new Error("Invalid completion action");
+  const filters = {
+    sender: checkRegExpr(actionParameters.checkSender, actionParameters.senderRegx),
+    subject: checkRegExpr(actionParameters.checkSubject, actionParameters.subjectRegx),
+    recipient: checkRegExpr(actionParameters.checkRecipient, actionParameters.recipientRegx),
+    attachment: checkRegExpr(actionParameters.checkAttachment, actionParameters.attachmentRegx),
+    saveAttachment: checkRegExpr(actionParameters.saveAttachmentUseRegEx, actionParameters.saveAttachmentRegEx),
+  };
+  await getMessage(filters);
 } catch (e) {
   actionParameters.ExecutionResult = ERROR;
   actionParameters.ExecutionMessage = e.message;
@@ -313,5 +265,4 @@ try {
   logger.error(e.message);
   logger.error(e.stack.replace(e.message, ""));
 }
-
 return actionParameters.ExecutionResult;

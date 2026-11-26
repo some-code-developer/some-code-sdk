@@ -1,21 +1,15 @@
-// Documentation
-// https://googleapis.dev/nodejs/googleapis/latest/docs/
+const { google } = require("googleapis");
 
-const { google } = require('googleapis');
-
-var result = { status: SUCCESS, message: 'Success' };
-
+const result = { status: SUCCESS, message: "Success" };
 try {
-  const client = new google.auth.JWT(
-    connectionParameters.email,
-    null,
-    connectionParameters.password.split('\\n').join('\n'),
-    ['https://www.googleapis.com/auth/indexing'],
-    null
-  );
+  const client = new google.auth.JWT({
+    email: connectionParameters.email,
+    key: connectionParameters.password.split("\\n").join("\n"),
+    scopes: ["https://www.googleapis.com/auth/indexing"],
+  });
   await client.authorize();
-} catch (e) {
+} catch (error) {
   result.status = ERROR;
-  result.message = e.message;
+  result.message = error.message;
 }
 return result;

@@ -1,16 +1,15 @@
-// Documentation
-// https://www.npmjs.com/package/redis
-
-const { createClient } = require('redis');
+const { createClient } = require("redis");
 
 actionParameters.ExecutionResult = SUCCESS;
+let client;
 try {
-  let url;
-  if (actionParameters.connection.password)
-    url = `redis://${actionParameters.connection.username}:${actionParameters.connection.password}@${actionParameters.connection.host}:${actionParameters.connection.port}`;
-  else url = `redis://${actionParameters.connection.host}:${actionParameters.connection.port}`;
-
-  const client = createClient({ url });
+  const connection = actionParameters.connection;
+  client = createClient({
+    socket: { host: connection.host, port: Number(connection.port) || 6379, reconnectStrategy: false },
+    username: connection.username || undefined,
+    password: connection.password || undefined,
+  });
+  client.on("error", (error) => logger.error(error.message));
   await client.connect();
   await client.set(actionParameters.key, actionParameters.value);
 } catch (e) {
@@ -19,5 +18,7 @@ try {
   stepExecutionInfo.message = e.message;
   logger.error(e.message);
   logger.error(e.stack.replace(e.message, ""));
+} finally {
+  if (client?.isOpen) client.destroy();
 }
 return actionParameters.ExecutionResult;

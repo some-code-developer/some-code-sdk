@@ -81,7 +81,7 @@ const getFieldsSql = (type, table) => {
     return `Select TC.Column_ID as "no",
                    TC.COLUMN_NAME as "field",
                    upper(TC.DATA_TYPE) as "data_type",
-                   tc.data_default as db_default",
+                   tc.data_default as "db_default",
                    CASE tc.NULLABLE 
                    WHEN 'N' THEN 'Yes'
                    WHEN 'Y' THEN 'No'
@@ -90,7 +90,7 @@ const getFieldsSql = (type, table) => {
                    TC.DATA_SCALE as "field_scale"
             from all_Tab_Columns TC,
             all_col_comments c
-            Where  TC.OWNER||'.'||TC.Table_Name='${table}' and
+            Where  TC.OWNER||'.'||TC.Table_Name='${table.replace(/"((?:[^"]|"")*)"/g, (_, value) => value.replace(/""/g, '"'))}' and
                    TC.OWNER=C.OWNER and
                    TC.Table_Name=C.Table_Name and
                    TC.COLUMN_NAME=C.COLUMN_NAME 
@@ -115,7 +115,7 @@ const getTablesSql = (type) => {
     return `SELECT CONCAT(table_schema,'.',table_name) as table_name FROM information_schema.tables WHERE table_type ='BASE TABLE' and table_schema not in ('information_schema','mysql','performance_schema','sys') order by 1`;
 
   if (type === "oracle")
-    return `SELECT owner||'.'||Decode(INSTRB(table_name,' ', 1, 1),0,table_name,'"'||table_name||'"') as table_name FROM all_tables order by 1`;
+    return `SELECT owner||'.'||Decode(INSTRB(table_name,' ', 1, 1),0,table_name,'"'||table_name||'"') as "table_name" FROM all_tables order by 1`;
 };
 
 const splitStringDelimited = (inputString, delimiter, optionalQuote = null) => {
@@ -127,7 +127,10 @@ const splitStringDelimited = (inputString, delimiter, optionalQuote = null) => {
     const currentChar = inputString[i];
 
     if (currentChar === optionalQuote) {
-      insideQuote = !insideQuote;
+      if (insideQuote && inputString[i + 1] === optionalQuote) {
+        currentToken += optionalQuote;
+        i++;
+      } else insideQuote = !insideQuote;
     } else if (currentChar === delimiter && !insideQuote) {
       result.push(currentToken);
       currentToken = "";
@@ -161,8 +164,8 @@ const splitStringFixed = (inputString, widths) => {
   return result;
 };
 
-function splitStringNoQuote(inputString) {
-  let resultArray = inputString.split(actionParameters.sourceDelimiter);
+function splitStringNoQuote(inputString, delimiter) {
+  let resultArray = inputString.split(delimiter);
   return resultArray;
 }
 

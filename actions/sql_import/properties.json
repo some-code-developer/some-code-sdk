@@ -31,7 +31,7 @@
     "name": "sourceFormat",
     "variableName": "#sourceFormat#",
     "propertytype": "select",
-    "default": "1",
+    "default": "Delimited",
     "required": false,
     "response": false,
     "keys": "Fixed\nDelimited",
